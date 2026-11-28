@@ -149,6 +149,7 @@ def fmt_pct(x) -> str:
 # Utilidades de cálculo
 # ─────────────────────────────────────────────────────────────────────────────
 MIN_SPREAD = 0.005
+MC_SIMS = 15_000
 
 def safe_irr(cashflows):
     try:
@@ -180,44 +181,25 @@ def payback_discounted(capex0: float, fcfs: np.ndarray, wacc: float):
             return float(i - 1 + frac)
     return None
 
-def committee_check(npv_base, prob_neg, p50, p5):
-    checks = [
-        ("VAN base > 0",   npv_base > 0),
-        ("P(VAN<0) ≤ 20%", prob_neg <= 0.20),
-        ("P50(VAN) > 0",   p50 > 0),
-        ("P5(VAN) > 0",    p5 > 0),
-    ]
-    ok = sum(b for _, b in checks)
-    if ok == len(checks): return "APROBADO", checks
-    if ok == 0:           return "RECHAZADO", checks
-    return "OBSERVADO", checks
-
 # ─────────────────────────────────────────────────────────────────────────────
-# Monte Carlo (distribuciones triangulares)
+# Monte Carlo con variaciones predefinidas alrededor del caso base
 # ─────────────────────────────────────────────────────────────────────────────
-@st.cache_data(show_spinner=False)
-def run_monte_carlo(sims, fcf_y1, n_years, g_inf,
-                    g_min, g_mode, g_max,
-                    w_min, w_mode, w_max,
-                    capex_min, capex_mode, capex_max,
-                    fcf_mult_min, fcf_mult_mode, fcf_mult_max):
-    rng     = np.random.default_rng()
-    g_s     = rng.triangular(g_min, g_mode, g_max, sims)
-    w_s     = rng.triangular(w_min, w_mode, w_max, sims)
-    capex_s = rng.triangular(capex_min, capex_mode, capex_max, sims)
-    mult_s  = rng.triangular(fcf_mult_min, fcf_mult_mode, fcf_mult_max, sims)
-    yrs    = np.arange(1, n_years + 1)
-    fcf1_s = fcf_y1 * mult_s
-    fcf_p  = fcf1_s[:, None] * (1.0 + g_s)[:, None] ** (yrs[None, :] - 1)
-    valid  = w_s > (g_inf + MIN_SPREAD)
-    npv_s  = np.full(sims, np.nan)
-    idx    = np.where(valid)[0]
-    if idx.size:
-        fv, wv, cv = fcf_p[idx], w_s[idx], capex_s[idx]
-        fv = fv.copy()
-        fv[:, -1] += (fv[:, -1] * (1 + g_inf)) / (wv - g_inf)
-        npv_s[idx] = np.sum(fv / (1 + wv)[:, None] ** yrs[None, :], axis=1) - cv
-    return npv_s
+@st.cache_data(show_spinner=False, max_entries=32)
+def run_monte_carlo(sims, fcf_y1, n_years, g_exp, g_inf, wacc, capex0):
+    # La semilla fija permite repetir un mismo ejemplo en clase.
+    rng = np.random.default_rng(42)
+    growth = g_exp + rng.triangular(-0.03, 0.0, 0.03, sims)
+    rates = wacc + rng.triangular(-0.02, 0.0, 0.02, sims)
+    initial_capex = capex0 * rng.triangular(0.90, 1.0, 1.10, sims)
+    first_fcf = fcf_y1 * rng.triangular(0.85, 1.0, 1.15, sims)
+    valid = (growth >= -1.0) & (rates > -1.0) & (rates > g_inf + MIN_SPREAD)
+    years = np.arange(1, n_years + 1)
+    rates = rates[valid]
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        flows = first_fcf[valid, None] * (1.0 + growth[valid, None]) ** (years - 1)
+        flows[:, -1] += flows[:, -1] * (1.0 + g_inf) / (rates - g_inf)
+        simulated_npv = np.sum(flows / (1.0 + rates[:, None]) ** years, axis=1) - initial_capex[valid]
+    return simulated_npv[np.isfinite(simulated_npv)]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Sidebar — Inputs con tooltips explicativos (hover)
@@ -310,31 +292,6 @@ g_exp = st.sidebar.number_input("g explícito (%) ciclo 1..N", value=5.0, step=0
 g_inf = st.sidebar.number_input("g perpetuidad (%)", value=2.0, step=0.10,
     help="Tasa de crecimiento a largo plazo (para siempre). Generalmente igual o menor a la inflación esperada del país. DEBE ser menor que el WACC.") / 100
 
-st.sidebar.divider()
-st.sidebar.header("4) Monte Carlo")
-sims = int(st.sidebar.slider("Simulaciones", 5_000, 60_000, 15_000, 1_000,
-    help="Cantidad de escenarios aleatorios a simular. Más simulaciones = mayor precisión, pero más tiempo de cálculo."))
-st.sidebar.caption("Distribuciones triangulares · RNG sin semilla fija.")
-g_min_mc    = st.sidebar.number_input("g mín (%)",        value=2.0, step=0.25, help="Peor caso de crecimiento en la simulación.") / 100
-g_mode_mc   = st.sidebar.number_input("g base (%)",       value=5.0, step=0.25, help="Caso más probable de crecimiento.") / 100
-g_max_mc    = st.sidebar.number_input("g máx (%)",        value=8.0, step=0.25, help="Mejor caso de crecimiento en la simulación.") / 100
-wacc_range  = st.sidebar.number_input("WACC rango ± (%)", value=2.0, step=0.25, help="El WACC varía entre (WACC - rango) y (WACC + rango) en la simulación.") / 100
-capex_min_mc  = st.sidebar.number_input(f"CAPEX mín [{CURRENCY}]", value=max(capex0*0.90, 1.0), step=_DEF["step_big"], format=_money_fmt, help="Inversión inicial en el mejor escenario (menor costo).")
-_money_hint(capex_min_mc)
-capex_mode_mc = st.sidebar.number_input(f"CAPEX base [{CURRENCY}]", value=capex0,              step=_DEF["step_big"], format=_money_fmt, help="Inversión inicial más probable.")
-_money_hint(capex_mode_mc)
-capex_max_mc  = st.sidebar.number_input(f"CAPEX máx [{CURRENCY}]",  value=capex0 * 1.10,       step=_DEF["step_big"], format=_money_fmt, help="Inversión inicial en el peor escenario (mayor costo).")
-_money_hint(capex_max_mc)
-
-st.sidebar.caption(
-    "El modelo también simula que el primer año de flujo de caja podría salir "
-    "hasta 15% mejor o peor de lo calculado, para no depender de un único número."
-)
-# Rango de variación del FCF₁ en el Monte Carlo. Fijo: no es un parámetro que se
-# enseñe en la materia (a diferencia de WACC, CAPM o crecimiento), así que no se
-# expone como control editable — solo agrega ruido a la simulación.
-mult_min, mult_mode, mult_max = 0.85, 1.00, 1.15
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Cálculos determinísticos
 # ─────────────────────────────────────────────────────────────────────────────
@@ -373,46 +330,20 @@ pb_simple = payback_simple(capex0, fcf_series)
 pb_disc   = payback_discounted(capex0, fcf_series, wacc) if np.isfinite(wacc) else None
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Monte Carlo
-# ─────────────────────────────────────────────────────────────────────────────
-w_min_mc  = max(wacc - wacc_range, 0.001)
-w_mode_mc = max(wacc, 0.001)
-w_max_mc  = max(wacc + wacc_range, 0.001)
-
-npv_s = run_monte_carlo(
-    sims, float(fcf_y1_calc), n_years, float(g_inf),
-    float(g_min_mc), float(g_mode_mc), float(g_max_mc),
-    float(w_min_mc), float(w_mode_mc), float(w_max_mc),
-    float(capex_min_mc), float(capex_mode_mc), float(capex_max_mc),
-    float(mult_min), float(mult_mode), float(mult_max),
-)
-valid_rate = float(np.isfinite(npv_s).mean())
-npv_valid  = npv_s[np.isfinite(npv_s)]
-
-if npv_valid.size:
-    prob_neg = float((npv_valid < 0).mean())
-    p5, p50, p95 = np.percentile(npv_valid, [5, 50, 95])
-    mean_mc = float(np.mean(npv_valid))
-    std_mc  = float(np.std(npv_valid))
-    var5    = float(np.percentile(npv_valid, 5))
-    cvar5   = float(np.mean(npv_valid[npv_valid <= var5])) if np.any(npv_valid <= var5) else var5
-else:
-    prob_neg = p5 = p50 = p95 = mean_mc = std_mc = cvar5 = float("nan")
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Dictamen del comité
+# Lectura del caso base
 # ─────────────────────────────────────────────────────────────────────────────
 if not np.isfinite(npv_base):
     verdict   = "OBSERVADO"
-    checks    = [("Consistencia TV (WACC > g∞ + spread)", False)]
-    rationale = "La TV no puede calcularse: WACC debe superar g∞ + spread mínimo. Ajustar supuestos."
+    checks    = [("VAN base calculable", False)]
+    rationale = "Revisá los supuestos para obtener un VAN base válido."
+elif npv_base > 0:
+    verdict   = "FAVORABLE"
+    checks    = [("VAN base > 0", True)]
+    rationale = "Con los supuestos del caso base, el proyecto genera valor al descontar sus flujos al WACC."
 else:
-    verdict, checks = committee_check(float(npv_base), float(prob_neg), float(p50), float(p5))
-    rationale = {
-        "APROBADO":  "El proyecto satisface criterios conservadores: creación de valor y downside controlado bajo incertidumbre razonable.",
-        "RECHAZADO": "El proyecto no cumple criterios mínimos. Se recomienda rediseñar supuestos clave o estructura de inversión antes de avanzar.",
-        "OBSERVADO": "El proyecto muestra potencial, pero requiere reforzar supuestos críticos y mitigaciones antes de aprobación final.",
-    }[verdict]
+    verdict   = "NO FAVORABLE"
+    checks    = [("VAN base > 0", False)]
+    rationale = "Con los supuestos del caso base, el VAN es cero o negativo. Revisá los supuestos del proyecto."
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Advertencias de validación
@@ -430,7 +361,7 @@ if irr_base is not None and irr_base < wacc:
 # Header del dashboard
 # ─────────────────────────────────────────────────────────────────────────────
 st.title("📊 ValuationSuite USIL — One-Pager Ejecutivo")
-st.caption(f"DCF · Monte Carlo · Sensibilidad · Moneda: {CURRENCY} · Pasá el mouse sobre ℹ️ para ver explicaciones")
+st.caption(f"DCF · Sensibilidad · Moneda: {CURRENCY} · Pasá el mouse sobre ℹ️ para ver explicaciones")
 
 hL, hR = st.columns([0.78, 0.22], gap="large")
 with hL:
@@ -449,19 +380,18 @@ with hL:
     </div>
     """, unsafe_allow_html=True)
 with hR:
-    pill_cls = "good" if verdict == "APROBADO" else ("bad" if verdict == "RECHAZADO" else "warn")
+    pill_cls = {"FAVORABLE": "good", "NO FAVORABLE": "bad", "OBSERVADO": "warn"}[verdict]
     st.markdown(f"""
     <div class="card" style="text-align:center;">
-      <div class="small">Dictamen automático</div>
+      <div class="small">Lectura del caso base</div>
       <div class="pill {pill_cls}" style="font-size:1rem;">{verdict}</div>
-      <div class="small" style="margin-top:6px;">Checklist + Monte Carlo</div>
     </div>
     """, unsafe_allow_html=True)
 
 st.markdown("")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# KPIs — 8 métricas con tooltips al pasar el mouse (help=)
+# KPIs del caso base
 # ─────────────────────────────────────────────────────────────────────────────
 r1c1, r1c2, r1c3, r1c4 = st.columns(4, gap="medium")
 r1c1.metric("VAN (base)", fmt_money_short(npv_base) if np.isfinite(npv_base) else "—", "Determinístico",
@@ -473,15 +403,11 @@ r1c3.metric("TIR − WACC", fmt_pct(irr_spread) if irr_spread is not None else "
 r1c4.metric("WACC", fmt_pct(wacc), f"Ke {fmt_pct(ke)} · Kd {fmt_pct(kd)}",
     help="Costo Promedio Ponderado del Capital: tasa mínima de retorno que debe generar el proyecto para satisfacer a inversores y bancos. Combina Ke (costo del capital propio, calculado con CAPM) y Kd (costo de la deuda, ajustado por escudo fiscal).")
 
-r2c1, r2c2, r2c3, r2c4 = st.columns(4, gap="medium")
+r2c1, r2c2 = st.columns(2, gap="medium")
 r2c1.metric("Payback", f"{pb_simple:.1f} años" if pb_simple is not None else "N/A", "Simple",
     help="Período de recupero simple: años necesarios para recuperar la inversión inicial con los flujos de caja sin descontar. Más corto = mejor. Limitación: ignora el valor del dinero en el tiempo.")
 r2c2.metric("Payback (desc.)", f"{pb_disc:.1f} años" if pb_disc is not None else "N/A", "Descontado al WACC",
     help="Período de recupero descontado: igual que el payback simple, pero descuenta los flujos al WACC antes de acumularlos. Más conservador y preciso: reconoce que el dinero futuro vale menos que el dinero hoy.")
-r2c3.metric("P(VAN<0)", f"{prob_neg*100:.1f}%" if np.isfinite(prob_neg) else "—", "Monte Carlo",
-    help="Probabilidad de pérdida: % de simulaciones donde el VAN resultó negativo. < 10% = riesgo bajo ✅ | 10–20% = aceptable (límite del comité) | > 20% = riesgo elevado ⚠️. El comité aprueba si P(VAN<0) ≤ 20%.")
-r2c4.metric("P50 (VAN)", fmt_money_short(p50) if np.isfinite(p50) else "—", "Monte Carlo",
-    help="Mediana del VAN simulado: la mitad de los 15.000+ escenarios simulados tienen VAN por encima de este valor. Es el resultado 'más probable' o central. Si P50 > 0, en la mayoría de escenarios el proyecto es rentable.")
 
 st.markdown("")
 
@@ -506,7 +432,7 @@ with colA:
         f"EBIT: {fmt_money_short(ebit)} → NOPAT: {fmt_money_short(nopat)}\n"
         f"+ Dep: {fmt_money_short(dep_y1)} − CAPEX mant.: {fmt_money_short(capex_y1)} − ΔCT: {fmt_money_short(delta_wc)}"
     )
-    st.markdown("**Checklist Comité**")
+    st.markdown("**Criterio de evaluación**")
     for label, ok in checks:
         st.write(("✅ " if ok else "❌ ") + label)
     st.markdown("</div>", unsafe_allow_html=True)
@@ -546,11 +472,9 @@ with colB:
 st.markdown("")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Fila inferior: FCF proyectados + Monte Carlo
+# Flujos proyectados
 # ─────────────────────────────────────────────────────────────────────────────
-colC, colD = st.columns([0.50, 0.50], gap="large")
-
-with colC:
+with st.container():
     st.markdown('<div class="card">', unsafe_allow_html=True)
     st.markdown("### 📈 Flujos de caja proyectados (FCF)")
     st.markdown(
@@ -591,52 +515,6 @@ with colC:
     st.plotly_chart(fig_fcf, use_container_width=True, config={"displayModeBar": False})
     if np.isfinite(tv):
         st.caption(f"TV (año {n_years}): {fmt_money_short(tv)} · PV(TV): {fmt_money_short(pv_tv)}")
-    st.markdown("</div>", unsafe_allow_html=True)
-
-with colD:
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.markdown("### 🎲 Riesgo — Monte Carlo")
-    if npv_valid.size:
-        st.markdown(
-            f"<div class='small'>Sims: <b>{sims:,}</b> · válidas: <b>{valid_rate*100:.1f}%</b> · "
-            f"P(VAN&lt;0): <b>{prob_neg*100:.1f}%</b></div>",
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            f"<div class='small'>P5: <b>{fmt_money_short(p5)}</b> · P50: <b>{fmt_money_short(p50)}</b> · "
-            f"P95: <b>{fmt_money_short(p95)}</b> · CVaR5: <b>{fmt_money_short(cvar5)}</b></div>",
-            unsafe_allow_html=True,
-        )
-        fig_hist = go.Figure()
-        fig_hist.add_trace(go.Histogram(x=npv_valid, nbinsx=40, marker_color="#66a9ff", opacity=0.80))
-        fig_hist.add_vrect(x0=float(npv_valid.min()), x1=0, fillcolor="rgba(255,93,93,0.08)", line_width=0)
-        fig_hist.add_vline(x=0, line_color="rgba(255,93,93,0.85)", line_width=1.8,
-                           annotation_text="VAN=0", annotation_position="top right",
-                           annotation=dict(font_color="#ff5d5d", font_size=9))
-        for pct_val, label in [(p5, "P5"), (p50, "P50"), (p95, "P95")]:
-            if np.isfinite(pct_val):
-                fig_hist.add_vline(x=float(pct_val), line_dash="dash",
-                                   line_color="rgba(234,241,255,0.50)", line_width=1.5,
-                                   annotation_text=label,
-                                   annotation=dict(font_color="#eaf1ff", font_size=9))
-        fig_hist.update_layout(
-            height=280,
-            margin=dict(l=10, r=10, t=10, b=10),
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor="rgba(0,0,0,0)",
-            showlegend=False,
-            font=dict(color="#eaf1ff", size=10),
-            bargap=0.04,
-        )
-        fig_hist.update_xaxes(showgrid=True, gridcolor="rgba(255,255,255,.07)")
-        fig_hist.update_yaxes(showgrid=True, gridcolor="rgba(255,255,255,.07)")
-        st.plotly_chart(fig_hist, use_container_width=True, config={"displayModeBar": False})
-        st.markdown(
-            "<div class='small'>P5 = adverso plausible · P50 = central · P95 = favorable · CVaR5 = severidad media del 5% peor.</div>",
-            unsafe_allow_html=True,
-        )
-    else:
-        st.warning("Monte Carlo sin resultados válidos. Revisar WACC vs g∞.")
     st.markdown("</div>", unsafe_allow_html=True)
 
 st.markdown(
@@ -726,6 +604,45 @@ st.markdown(f"""
 st.divider()
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Monte Carlo opcional
+# ─────────────────────────────────────────────────────────────────────────────
+sims = 0
+npv_valid = np.array([], dtype=float)
+valid_rate = prob_neg = p50 = None
+if st.toggle("Activar Monte Carlo", help="Ejercicio complementario. La lectura del caso base se determina con el VAN base."):
+    if not np.isfinite(npv_base):
+        st.warning("Para ejecutar Monte Carlo, primero obtené un VAN base válido.")
+    elif g_exp < -1.0 or g_inf < -1.0:
+        st.warning("Para ejecutar Monte Carlo, usá tasas de crecimiento de −100 % o más.")
+    else:
+        sims = MC_SIMS
+        npv_valid = run_monte_carlo(sims, fcf_y1_calc, n_years, g_exp, g_inf, wacc, capex0)
+        valid_rate = npv_valid.size / sims
+        valid_count = f"{npv_valid.size:,}".replace(",", ".")
+        total_count = f"{sims:,}".replace(",", ".")
+        st.caption(
+            "Variaciones desde el caso base: WACC ±2 p.p., crecimiento proyectado ±3 p.p., "
+            "inversión inicial ±10 % y flujo del primer año ±15 %."
+        )
+        st.caption(f"Escenarios válidos: {valid_count} de {total_count}.")
+        if npv_valid.size:
+            prob_neg = float((npv_valid < 0).mean())
+            p50 = float(np.median(npv_valid))
+            st.metric("Escenarios válidos con VAN negativo", f"{prob_neg:.1%}")
+            fig_hist = go.Figure(go.Histogram(x=npv_valid, nbinsx=35, marker_color="#66a9ff"))
+            if npv_valid.min() < 0 < npv_valid.max():
+                fig_hist.add_vline(x=0, line_color="#ff5d5d", annotation_text="VAN = 0")
+            fig_hist.update_layout(
+                xaxis_title=f"VAN simulado ({CURRENCY})",
+                yaxis_title="Escenarios",
+                height=260,
+                margin=dict(l=10, r=10, t=15, b=10),
+            )
+            st.plotly_chart(fig_hist, config={"displayModeBar": False})
+        else:
+            st.warning("Ningún escenario permitió calcular un VAN. Revisá los supuestos del caso base.")
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Export — TXT + PDF
 # ─────────────────────────────────────────────────────────────────────────────
 st.header("📥 Export")
@@ -756,14 +673,9 @@ onepager = rep.OnePager(
     pv_tv=float(pv_tv)   if np.isfinite(pv_tv)  else None,
     tv=float(tv)          if np.isfinite(tv)      else None,
     sims=int(sims),
-    valid_rate=float(valid_rate) if np.isfinite(valid_rate) else None,
-    prob_neg=float(prob_neg)     if np.isfinite(prob_neg)   else None,
-    p5=float(p5)       if np.isfinite(p5)   else None,
-    p50=float(p50)     if np.isfinite(p50)  else None,
-    p95=float(p95)     if np.isfinite(p95)  else None,
-    mean=float(mean_mc) if np.isfinite(mean_mc) else None,
-    std=float(std_mc)   if np.isfinite(std_mc)  else None,
-    cvar5=float(cvar5)  if np.isfinite(cvar5)   else None,
+    valid_rate=valid_rate,
+    prob_neg=prob_neg,
+    p50=p50,
     checks=[(a, bool(b)) for a, b in checks],
     fcf_years=[float(x) for x in fcf_series],
 )

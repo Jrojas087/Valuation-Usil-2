@@ -59,7 +59,10 @@ def wrap(s: str, width: int) -> list[str]:
     return textwrap.wrap(s, width=width, break_long_words=False, replace_whitespace=False)
 
 def badge(verdict: str) -> str:
-    return {"APROBADO": "✅", "OBSERVADO": "⚠️", "RECHAZADO": "⛔"}.get(verdict, "—")
+    return {
+        "FAVORABLE": "✅", "NO FAVORABLE": "⛔", "OBSERVADO": "⚠️",
+        "APROBADO": "✅", "RECHAZADO": "⛔",
+    }.get(verdict, "—")
 
 # ─── Ajuste de texto a un ancho máximo (evita overflow fuera de recuadros) ─────
 def _fit_font(s: str, max_w: float, base: float, min_size: float = 6.0, bold: bool = False) -> float:
@@ -123,14 +126,19 @@ class OnePager:
     sims: int
     valid_rate: Optional[float]
     prob_neg: Optional[float]
-    p5: Optional[float]
     p50: Optional[float]
-    p95: Optional[float]
-    mean: Optional[float]
-    std: Optional[float]
-    cvar5: Optional[float]
     checks: Sequence[Tuple[str, bool]]
     fcf_years: Sequence[float]
+
+
+def _simulation_counts(report: OnePager) -> str:
+    total = f"{report.sims:,}".replace(",", ".")
+    if report.valid_rate is None:
+        return f"— / {total}"
+    valid = round(report.sims * report.valid_rate)
+    valid_label = f"{valid:,}".replace(",", ".")
+    return f"{valid_label} / {total}"
+
 
 # ─── TXT export ───────────────────────────────────────────────────────────────
 def build_onepager_text(r: OnePager) -> str:
@@ -141,8 +149,6 @@ def build_onepager_text(r: OnePager) -> str:
 
     pb  = "N/A" if r.payback_simple is None else f"{r.payback_simple:.2f} años"
     pbd = "N/A" if r.payback_discounted is None else f"{r.payback_discounted:.2f} años"
-    prob = "—"  if r.prob_neg is None else f"{r.prob_neg*100:.1f}%"
-
     lines = [
         "ONE-PAGER EJECUTIVO — EVALUACIÓN FINANCIERA",
         f"{r.institution}",
@@ -151,7 +157,7 @@ def build_onepager_text(r: OnePager) -> str:
         f"Proyecto: {r.project}  |  Responsable: {r.responsible}",
         *([ f"Integrantes: {r.integrantes}" ] if r.integrantes.strip() else []),
         "",
-        f"DICTAMEN: {r.verdict} {badge(r.verdict)}",
+        f"LECTURA DEL CASO BASE: {r.verdict} {badge(r.verdict)}",
         r.rationale,
         "",
         "KPIs (determinístico)",
@@ -176,16 +182,19 @@ def build_onepager_text(r: OnePager) -> str:
         f"- EBIT: {fc(r.ebit)}  |  NOPAT: {fc(r.nopat)}",
         f"- Depreciación: {fc(r.capex_y1)}  |  ΔCT (AR+INV-AP): {fc(r.delta_wc)}",
         "",
-        "Riesgo (Monte Carlo)",
-        f"- Simulaciones: {r.sims:,}  |  válidas: {'—' if r.valid_rate is None else f'{r.valid_rate*100:.1f}%'}",
-        f"- P(VAN<0): {prob}",
-        f"- P5/P50/P95: {fc(r.p5)} / {fc(r.p50)} / {fc(r.p95)}",
-        f"- Media: {fc(r.mean)}  |  σ: {fc(r.std)}  |  CVaR5: {fc(r.cvar5)}",
-        "",
-        "Checklist Comité",
+        "Criterio del caso base",
     ]
     for label, ok in r.checks:
         lines.append(("✅ " if ok else "❌ ") + label)
+    if r.sims:
+        lines += ["", "Monte Carlo (opcional)", f"- Válidas / ejecutadas: {_simulation_counts(r)}"]
+        if r.prob_neg is None:
+            lines.append("- Sin simulaciones válidas.")
+        else:
+            lines += [
+                f"- VAN negativo entre las válidas: {r.prob_neg*100:.1f}%",
+                f"- VAN mediano: {fc(r.p50)}",
+            ]
     lines += ["", "Uso académico (MBA). No sustituye due diligence."]
     return "\n".join(lines)
 
@@ -326,10 +335,12 @@ def generate_onepager_pdf(
 
     tx(id_left, top-17, f"ONE-PAGER EJECUTIVO  —  EVALUACIÓN FINANCIERA  ({C})", size=11, bold=True)
 
-    # Pill DICTAMEN — arriba a la derecha, tamaño ajustado al texto (no invade
+    # Etiqueta del caso base — arriba a la derecha, tamaño ajustado al texto (no invade
     # la columna de identificación de abajo, evitando cualquier solapamiento).
-    pill_col = good if onepager.verdict == "APROBADO" else (bad if onepager.verdict == "RECHAZADO" else warn_c)
-    pill_txt = f"DICTAMEN: {onepager.verdict}"
+    pill_col = {
+        "FAVORABLE": good, "NO FAVORABLE": bad, "APROBADO": good, "RECHAZADO": bad,
+    }.get(onepager.verdict, warn_c)
+    pill_txt = f"CASO BASE: {onepager.verdict}"
     ph = 20
     pw = min(_pdfmetrics.stringWidth(pill_txt, "Helvetica-Bold", 9.5) + 26, id_w * 0.42)
     px = id_right - pw
@@ -370,17 +381,13 @@ def generate_onepager_pdf(
 
     pb   = "N/A" if onepager.payback_simple is None     else f"{onepager.payback_simple:.1f} años"
     pbd  = "N/A" if onepager.payback_discounted is None else f"{onepager.payback_discounted:.1f} años"
-    prob = "—"   if onepager.prob_neg is None           else f"{onepager.prob_neg*100:.1f}%"
-
     van_good  = (onepager.npv_base or 0) > 0
-    p50_good  = (onepager.p50 or 0) > 0
-    prob_ok   = onepager.prob_neg is not None and onepager.prob_neg <= 0.20
 
     kpis = [
         ("VAN (base)", fc(onepager.npv_base), "Escenario determinístico", good if van_good else bad),
-        ("TIR (base)", fp(onepager.irr_base), f"vs. WACC {fp(onepager.wacc)}", accent),
+        ("TIR (base)", fp(onepager.irr_base), "Tasa interna de retorno", accent),
+        ("WACC",       fp(onepager.wacc),     f"Ke {fp(onepager.ke)} · Kd {fp(onepager.kd)}", accent),
         ("Payback",    f"{pb} / {pbd}",       "Simple / descontado", accent),
-        ("P(VAN<0)",   prob,                  f"Monte Carlo · P50 {fcs(onepager.p50)}", good if prob_ok else bad),
     ]
 
     kbot = y - kpi_h
@@ -406,9 +413,9 @@ def generate_onepager_pdf(
     rr(lx, mid_y, lw, mid_h, r=8, fill=card)
     rr(rx, mid_y, rw, mid_h, r=8, fill=card)
 
-    # — Decisión & supuestos —
+    # — Lectura del caso base —
     card_bottom_l = mid_y + 8   # margen inferior de seguridad de esta tarjeta
-    sec(lx+10, mid_y + mid_h - 15, "DECISIÓN & SUPUESTOS")
+    sec(lx+10, mid_y + mid_h - 15, "LECTURA DEL CASO BASE")
     hdiv(lx+10, mid_y + mid_h - 21, lx + lw - 10)
     yy = para(lx+10, mid_y + mid_h - 33, onepager.rationale, w=63, size=7.8, leading=10.5,
               min_y=card_bottom_l, max_lines=4)
@@ -430,7 +437,7 @@ def generate_onepager_pdf(
 
     checks_list = list(onepager.checks)
     if yy >= card_bottom_l + 10:
-        sec(lx+10, yy, "CHECKLIST COMITÉ", size=7.8)
+        sec(lx+10, yy, "CRITERIO DEL CASO BASE", size=7.8)
         yy -= 13
         for i, (label, ok) in enumerate(checks_list):
             if yy < card_bottom_l:
@@ -438,7 +445,7 @@ def generate_onepager_pdf(
                 tx(lx+13, yy + 10, f"(+{remaining} ítem{'s' if remaining != 1 else ''} más)", size=6.6, col=muted)
                 break
             c_col = good if ok else bad
-            tx_fit(lx+13, yy, ("✓  " if ok else "✗  ") + label, lw - 26, size=7.5, min_size=6.0, col=c_col)
+            tx_fit(lx+13, yy, ("Cumple: " if ok else "Revisar: ") + label, lw - 26, size=7.5, min_size=6.0, col=c_col)
             yy -= 10
 
     # — Estructura del valor —
@@ -506,14 +513,15 @@ def generate_onepager_pdf(
 
     y = mid_y - GAP
 
-    # ══ BLOQUE 4 — FCF BARS (izq 48%) + MONTE CARLO (der 52%) ═══════════════
-    lw2 = cw * 0.46 - 4
+    # ══ BLOQUE 4 — FLUJOS DE CAJA Y SIMULACIÓN OPCIONAL ══════════════════════
+    lw2 = cw * 0.46 - 4 if onepager.sims else cw
     rw2 = cw - lw2 - 8
     rx2 = left + lw2 + 8
 
     bot_y = y - bot_h
     rr(lx, bot_y, lw2, bot_h, r=8, fill=card)
-    rr(rx2, bot_y, rw2, bot_h, r=8, fill=card)
+    if onepager.sims:
+        rr(rx2, bot_y, rw2, bot_h, r=8, fill=card)
 
     # — FCF bars —
     sec(lx+10, bot_y + bot_h - 15, "FLUJOS DE CAJA PROYECTADOS (FCF)")
@@ -561,69 +569,47 @@ def generate_onepager_pdf(
             cv.setFont("Helvetica", 6.5)
             cv.drawCentredString(bxi + bw_b/2, label_y, f"Año {i+1}")
 
-    # — Monte Carlo —
-    sec(rx2+10, bot_y + bot_h - 15, "RIESGO — MONTE CARLO")
-    hdiv(rx2+10, bot_y + bot_h - 21, rx2 + rw2 - 10)
+    if onepager.sims:
+        sec(rx2+10, bot_y + bot_h - 15, "MONTE CARLO (OPCIONAL)")
+        hdiv(rx2+10, bot_y + bot_h - 21, rx2 + rw2 - 10)
+        mc_left, mc_right = rx2+10, rx2+rw2-10
+        mly = bot_y + bot_h - 32
+        kv_row(mc_left, mc_right, mly, "Válidas / ejecutadas:", _simulation_counts(onepager), size=7.2)
+        if onepager.prob_neg is None:
+            tx(mc_left, mly - 12, "Sin simulaciones válidas.", size=7.2, col=muted)
+        else:
+            kv_row(
+                mc_left, mc_right, mly - 10, "VAN negativo entre las válidas:",
+                f"{onepager.prob_neg*100:.1f}%", size=7.2,
+            )
+            kv_row(mc_left, mc_right, mly - 20, "VAN mediano:", fcs(onepager.p50), size=7.2)
 
-    # Filas etiqueta/valor con auto-ajuste — evita overflow con montos PYG largos
-    mc_left, mc_right = rx2+10, rx2+rw2-10
-    mly = bot_y + bot_h - 32
-    prob_str = "—" if onepager.prob_neg is None else f"{onepager.prob_neg*100:.1f}%"
-    for lbl, val, s_col in [
-        ("Simulaciones:", f"{onepager.sims:,}".replace(",", "."), muted),
-        ("P(VAN<0):", prob_str, good if prob_ok else bad),
-        ("P5:",    fcs(onepager.p5),    muted),
-        ("P50:",   fcs(onepager.p50),   good if p50_good else bad),
-        ("P95:",   fcs(onepager.p95),   muted),
-        ("CVaR5:", fcs(onepager.cvar5), bad),
-        ("σ:",     fcs(onepager.std),   muted),
-    ]:
-        kv_row(mc_left, mc_right, mly, lbl, val, size=7.2, col=s_col)
-        mly -= 10
+        if hist_counts is not None and hist_edges is not None and len(hist_counts) > 0:
+            hx = rx2 + 12
+            hy = bot_y + 14
+            hw = rw2 - 24
+            hh = max(mly - 32 - hy, 20)
+            cv.setFillColor(colors.Color(1, 1, 1, alpha=0.04))
+            cv.roundRect(hx, hy, hw, hh, 4, stroke=0, fill=1)
 
-    # Histograma
-    hx = rx2 + 12
-    hy = bot_y + 14
-    hw = rw2 - 24
-    hh = max(mly - hy - 6, 20)
+            maxc = max(max(hist_counts), 1)
+            bwh = hw / len(hist_counts)
+            lo = float(hist_edges[0])
+            hi_e = float(hist_edges[-1])
 
-    cv.setFillColor(colors.Color(1, 1, 1, alpha=0.04))
-    cv.roundRect(hx, hy, hw, hh, 4, stroke=0, fill=1)
+            for i, count in enumerate(hist_counts):
+                bh_h = (count / maxc) * hh
+                bxi = hx + i * bwh
+                mid_v = (hist_edges[i] + hist_edges[i + 1]) / 2
+                bar_col = bad if mid_v < 0 else accent
+                cv.setFillColor(colors.Color(bar_col.red, bar_col.green, bar_col.blue, alpha=0.65))
+                cv.rect(bxi, hy, bwh * 0.90, bh_h, stroke=0, fill=1)
 
-    if hist_counts is not None and hist_edges is not None and len(hist_counts) > 0:
-        maxc = max(hist_counts) if max(hist_counts) > 0 else 1
-        nbh  = len(hist_counts)
-        bwh  = hw / nbh
-        lo   = float(hist_edges[0])
-        hi_e = float(hist_edges[-1])
-
-        for i, cnt in enumerate(hist_counts):
-            bh_h = (cnt / maxc) * hh
-            bxi  = hx + i * bwh
-            mid_v = (hist_edges[i] + hist_edges[i + 1]) / 2
-            ch   = bad if mid_v < 0 else accent
-            cv.setFillColor(colors.Color(ch.red, ch.green, ch.blue, alpha=0.65))
-            cv.rect(bxi, hy, bwh * 0.90, bh_h, stroke=0, fill=1)
-
-        def x_at(v):
-            return hx + (float(v) - lo) / (hi_e - lo) * hw if hi_e > lo else hx
-
-        if lo < 0 < hi_e:
-            xx = x_at(0)
-            cv.setStrokeColor(colors.Color(bad.red, bad.green, bad.blue, alpha=0.85))
-            cv.setLineWidth(1.2)
-            cv.setDash()
-            cv.line(xx, hy, xx, hy + hh)
-
-        for pv_val in [onepager.p5, onepager.p50, onepager.p95]:
-            if pv_val is None or not math.isfinite(pv_val):
-                continue
-            xx = x_at(pv_val)
-            cv.setStrokeColor(colors.Color(1, 1, 1, alpha=0.38))
-            cv.setLineWidth(0.8)
-            cv.setDash(3, 3)
-            cv.line(xx, hy, xx, hy + hh)
-            cv.setDash()
+            if lo < 0 < hi_e:
+                zero_x = hx + (0 - lo) / (hi_e - lo) * hw
+                cv.setStrokeColor(colors.Color(bad.red, bad.green, bad.blue, alpha=0.85))
+                cv.setLineWidth(1.2)
+                cv.line(zero_x, hy, zero_x, hy + hh)
 
     # ══ FOOTER ══════════════════════════════════════════════════════════════
     hdiv(left, bot_y - 5, right)
