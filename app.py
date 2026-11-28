@@ -4,13 +4,13 @@
 
 import io
 from datetime import date
+from importlib import reload
+from threading import Lock
 
 import numpy as np
 import numpy_financial as npf
 import plotly.graph_objects as go
 import streamlit as st
-
-import report_usil as rep
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Page config
@@ -20,6 +20,20 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+
+@st.cache_resource(show_spinner=False)
+def report_import_lock():
+    return Lock()
+
+
+with report_import_lock():
+    import report_usil as rep
+
+    # Streamlit puede conservar el módulo anterior durante una actualización en caliente.
+    required_report_fields = {"dep_y1", "irr_includes_terminal"}
+    if not required_report_fields.issubset(rep.OnePager.__dataclass_fields__):
+        rep = reload(rep)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CSS premium dark — métricas compactas
