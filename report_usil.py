@@ -129,6 +129,15 @@ class OnePager:
     p50: Optional[float]
     checks: Sequence[Tuple[str, bool]]
     fcf_years: Sequence[float]
+    dep_y1: Optional[float] = None
+    irr_includes_terminal: bool = True
+
+
+def _tax_benefit_note(report: OnePager) -> Optional[str]:
+    if report.ebit < 0:
+        benefit = max(0.0, report.nopat - report.ebit)
+        return f"Ahorro fiscal inmediato por pérdida operativa: {_fmt_cur(benefit, report.currency)}"
+    return None
 
 
 def _simulation_counts(report: OnePager) -> str:
@@ -149,6 +158,9 @@ def build_onepager_text(r: OnePager) -> str:
 
     pb  = "N/A" if r.payback_simple is None else f"{r.payback_simple:.2f} años"
     pbd = "N/A" if r.payback_discounted is None else f"{r.payback_discounted:.2f} años"
+    irr_label = "TIR (base)" if r.irr_includes_terminal else "TIR (años proyectados)"
+    irr_note = "" if r.irr_includes_terminal else " (sin valor terminal)"
+    tax_benefit_note = _tax_benefit_note(r)
     lines = [
         "ONE-PAGER EJECUTIVO — EVALUACIÓN FINANCIERA",
         f"{r.institution}",
@@ -162,7 +174,7 @@ def build_onepager_text(r: OnePager) -> str:
         "",
         "KPIs (determinístico)",
         f"- VAN (base): {fc(r.npv_base)}",
-        f"- TIR (base): {fp(r.irr_base)}",
+        f"- {irr_label}: {fp(r.irr_base)}{irr_note}",
         f"- Payback: {pb}  |  Payback descontado: {pbd}",
         "",
         "Supuestos clave",
@@ -180,7 +192,9 @@ def build_onepager_text(r: OnePager) -> str:
         "",
         "Puente contable → FCF Año 1",
         f"- EBIT: {fc(r.ebit)}  |  NOPAT: {fc(r.nopat)}",
-        f"- Depreciación: {fc(r.capex_y1)}  |  ΔCT (AR+INV-AP): {fc(r.delta_wc)}",
+        f"- Depreciación: {fc(r.dep_y1)}  |  CAPEX de mantenimiento: {fc(r.capex_y1)}",
+        f"- ΔCT (AR+INV-AP): {fc(r.delta_wc)}",
+        *([f"- {tax_benefit_note}"] if tax_benefit_note else []),
         "",
         "Criterio del caso base",
     ]
@@ -382,10 +396,12 @@ def generate_onepager_pdf(
     pb   = "N/A" if onepager.payback_simple is None     else f"{onepager.payback_simple:.1f} años"
     pbd  = "N/A" if onepager.payback_discounted is None else f"{onepager.payback_discounted:.1f} años"
     van_good  = (onepager.npv_base or 0) > 0
+    irr_label = "TIR (base)" if onepager.irr_includes_terminal else "TIR (años proyectados)"
+    irr_note = "Tasa interna de retorno" if onepager.irr_includes_terminal else "Sin valor terminal"
 
     kpis = [
         ("VAN (base)", fc(onepager.npv_base), "Escenario determinístico", good if van_good else bad),
-        ("TIR (base)", fp(onepager.irr_base), "Tasa interna de retorno", accent),
+        (irr_label,    fp(onepager.irr_base), irr_note, accent),
         ("WACC",       fp(onepager.wacc),     f"Ke {fp(onepager.ke)} · Kd {fp(onepager.kd)}", accent),
         ("Payback",    f"{pb} / {pbd}",       "Simple / descontado", accent),
     ]
@@ -423,12 +439,16 @@ def generate_onepager_pdf(
 
     sec(lx+10, yy, "SUPUESTOS CLAVE", size=7.8)
     yy -= 13
-    for b in [
+    assumptions = [
         f"Horizonte: {onepager.n_years} años + perpetuidad   g: {fp(onepager.g_exp)}   g∞: {fp(onepager.g_inf)}",
         f"WACC: {fp(onepager.wacc)}   Ke: {fp(onepager.ke)}   Kd: {fp(onepager.kd)}",
         f"CAPEX inicial: {fc(onepager.capex0)}",
         f"FCF Año 1: {fc(onepager.fcf1)}   EBIT: {fc(onepager.ebit)}",
-    ]:
+    ]
+    tax_benefit_note = _tax_benefit_note(onepager)
+    if tax_benefit_note:
+        assumptions.append(tax_benefit_note)
+    for b in assumptions:
         if yy < card_bottom_l:
             break
         tx_fit(lx+13, yy, "•  " + b, lw - 26, size=7.5, min_size=6.0, col=muted)

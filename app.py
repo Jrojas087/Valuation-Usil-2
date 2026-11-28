@@ -134,7 +134,7 @@ def fmt_money_short(x) -> str:
         return f"{sign}{_sym} {av/1_000_000:.2f}M"
     if av >= 1_000:
         return f"{sign}{_sym} {av/1_000:.1f}K"
-    return f"{sign}" + fmt_money(v)
+    return f"{sign}{fmt_money(av)}"
 
 def fmt_pct(x) -> str:
     try:
@@ -154,11 +154,28 @@ MC_SIMS = 15_000
 def safe_irr(cashflows):
     try:
         irr = float(npf.irr(cashflows))
-        if not np.isfinite(irr) or irr < -0.99 or irr > 2.0:
-            return None
-        return irr
     except Exception:
         return None
+    return irr if np.isfinite(irr) and irr > -1.0 else None
+
+
+def valid_discount_rate(wacc: float) -> bool:
+    return np.isfinite(wacc) and wacc > -1.0
+
+
+def calculate_dcf(capex0: float, fcfs: np.ndarray, years: np.ndarray, wacc: float, g_inf: float):
+    unavailable = (float("nan"),) * 4
+    if not (valid_discount_rate(wacc) and wacc > g_inf + MIN_SPREAD):
+        return unavailable
+
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        discount_factors = (1 + wacc) ** years
+        terminal_value = float(fcfs[-1] * (1 + g_inf) / (wacc - g_inf))
+        pv_fcf = float(np.sum(fcfs / discount_factors))
+        pv_tv = float(terminal_value / discount_factors[-1])
+        npv = pv_fcf + pv_tv - capex0
+    result = terminal_value, pv_fcf, pv_tv, npv
+    return result if np.isfinite(result).all() else unavailable
 
 def payback_simple(capex0: float, fcfs: np.ndarray):
     cum = -capex0
@@ -242,7 +259,7 @@ crp = st.sidebar.number_input("CRP (%)", value=2.0, step=0.1,
 beta_u = st.sidebar.number_input("βU (desapalancada)", value=0.90, step=0.05,
     help="Beta desapalancada: mide el riesgo del negocio sin el efecto de la deuda. β=1 = mismo riesgo que el mercado. β<1 = menos riesgoso. Consultá betas por sector en Damodaran.com.")
 tax_rate = st.sidebar.number_input("Impuesto T (%)", value=10.0, step=0.5,
-    help="Tasa del impuesto a la renta corporativa. Paraguay (IRACIS): 10%. Perú: 29.5%. Argentina: 35%.") / 100
+    help="Tasa del Impuesto a la Renta Empresarial (IRE) en Paraguay. El ejemplo usa 10 %.") / 100
 
 st.sidebar.divider()
 st.sidebar.header("2) Estructura de capital")
@@ -311,23 +328,17 @@ fcf_y1_calc = nopat + dep_y1 - capex_y1 - delta_wc
 years      = np.arange(1, n_years + 1)
 fcf_series = fcf_y1_calc * (1 + g_exp) ** (years - 1)
 
-valid_tv = wacc > (g_inf + MIN_SPREAD)
-if valid_tv:
-    tv       = (fcf_series[-1] * (1 + g_inf)) / (wacc - g_inf)
-    pv_fcf   = float(np.sum(fcf_series / (1 + wacc) ** years))
-    pv_tv    = float(tv / (1 + wacc) ** n_years)
-    npv_base = pv_fcf + pv_tv - capex0
-else:
-    tv = pv_fcf = pv_tv = npv_base = float("nan")
+tv, pv_fcf, pv_tv, npv_base = calculate_dcf(capex0, fcf_series, years, wacc, g_inf)
+valid_tv = np.isfinite(npv_base)
 
 cashflows = [-capex0] + list(fcf_series)
-if np.isfinite(tv):
-    cashflows[-1] += float(tv)
+if valid_tv:
+    cashflows[-1] += tv
 irr_base   = safe_irr(cashflows)
-irr_spread = (irr_base - wacc) if (irr_base is not None and np.isfinite(wacc)) else None
+irr_spread = irr_base - wacc if valid_tv and irr_base is not None else None
 
 pb_simple = payback_simple(capex0, fcf_series)
-pb_disc   = payback_discounted(capex0, fcf_series, wacc) if np.isfinite(wacc) else None
+pb_disc   = payback_discounted(capex0, fcf_series, wacc) if valid_discount_rate(wacc) else None
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Lectura del caso base
@@ -352,10 +363,14 @@ if (cvar_y1 + cfix_y1) > sales_y1:
     st.warning("⚠️ Costos operativos (variables + fijos) superan las ventas Año 1. EBIT será negativo.")
 if fcf_y1_calc < 0:
     st.warning(f"⚠️ FCF Año 1 calculado es negativo ({fmt_money(fcf_y1_calc)}). Verificar el bridge contable.")
-if not valid_tv:
+if not valid_discount_rate(wacc):
+    st.error("⛔ El WACC debe ser superior a −100 % para descontar los flujos.")
+elif wacc <= g_inf + MIN_SPREAD:
     st.error(f"⛔ WACC ({fmt_pct(wacc)}) no supera g∞ + spread ({fmt_pct(g_inf + MIN_SPREAD)}). Valor terminal inválido.")
-if irr_base is not None and irr_base < wacc:
-    st.warning(f"⚠️ TIR ({fmt_pct(irr_base)}) < WACC ({fmt_pct(wacc)}): el proyecto destruye valor respecto al costo de capital.")
+elif not valid_tv:
+    st.error("⛔ No se pudo calcular el VAN y el valor terminal con los supuestos ingresados.")
+if irr_spread is not None and irr_spread < 0:
+    st.warning(f"⚠️ La TIR del caso base ({fmt_pct(irr_base)}) está por debajo del WACC ({fmt_pct(wacc)}).")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Header del dashboard
@@ -396,10 +411,15 @@ st.markdown("")
 r1c1, r1c2, r1c3, r1c4 = st.columns(4, gap="medium")
 r1c1.metric("VAN (base)", fmt_money_short(npv_base) if np.isfinite(npv_base) else "—", "Determinístico",
     help="Valor Actual Neto: mide si el proyecto crea o destruye valor. VAN > 0 = rentable ✅ | VAN < 0 = destruye valor ❌. Es la métrica más importante. Fórmula: suma de FCF descontados al WACC + Valor Terminal − Inversión Inicial.")
-r1c2.metric("TIR (base)", fmt_pct(irr_base) if irr_base is not None else "N/A", "Determinístico",
-    help="Tasa Interna de Retorno: rentabilidad anual del proyecto. Comparala con el WACC: si TIR > WACC, el proyecto rinde más de lo que cuesta financiarlo ✅. Si TIR < WACC, destruye valor ❌.")
+r1c2.metric(
+    "TIR (base)" if valid_tv else "TIR (años proyectados)",
+    fmt_pct(irr_base) if irr_base is not None else "N/A",
+    "Con valor terminal" if valid_tv else "Sin valor terminal",
+    delta_color="off",
+    help="Tasa que lleva a cero el VAN de los flujos incluidos en este cálculo.",
+)
 r1c3.metric("TIR − WACC", fmt_pct(irr_spread) if irr_spread is not None else "N/A", "Spread sobre costo capital",
-    help="Spread: cuánto rinde el proyecto POR ENCIMA de su costo de capital. Positivo = crea valor. Cuanto mayor, más atractivo. Equivale al 'margen financiero' del proyecto.")
+    help="Diferencia en puntos porcentuales entre la TIR del caso base y el WACC. Se muestra cuando la TIR incluye el valor terminal.")
 r1c4.metric("WACC", fmt_pct(wacc), f"Ke {fmt_pct(ke)} · Kd {fmt_pct(kd)}",
     help="Costo Promedio Ponderado del Capital: tasa mínima de retorno que debe generar el proyecto para satisfacer a inversores y bancos. Combina Ke (costo del capital propio, calculado con CAPM) y Kd (costo de la deuda, ajustado por escudo fiscal).")
 
@@ -432,6 +452,11 @@ with colA:
         f"EBIT: {fmt_money_short(ebit)} → NOPAT: {fmt_money_short(nopat)}\n"
         f"+ Dep: {fmt_money_short(dep_y1)} − CAPEX mant.: {fmt_money_short(capex_y1)} − ΔCT: {fmt_money_short(delta_wc)}"
     )
+    if ebit < 0 and nopat > ebit:
+        st.caption(
+            f"Con EBIT negativo, el NOPAT supone que un ahorro fiscal de {fmt_money(nopat - ebit)} "
+            "puede aprovecharse en el mismo ejercicio."
+        )
     st.markdown("**Criterio de evaluación**")
     for label, ok in checks:
         st.write(("✅ " if ok else "❌ ") + label)
@@ -482,8 +507,9 @@ with st.container():
         unsafe_allow_html=True,
     )
     bar_colors = ["#27d17c" if f >= 0 else "#ff5d5d" for f in fcf_series]
-    cum_pv = (np.cumsum(fcf_series / (1 + wacc) ** years)
-              if np.isfinite(wacc) else np.full(len(years), float("nan")))
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        cum_pv = (np.cumsum(fcf_series / (1 + wacc) ** years)
+                  if valid_discount_rate(wacc) else np.full(len(years), float("nan")))
 
     fig_fcf = go.Figure()
     fig_fcf.add_trace(go.Bar(
@@ -533,13 +559,14 @@ st.caption("VAN recalculado variando WACC (filas) y g explícito (columnas). Ver
 
 with st.expander("ℹ️ ¿Cómo leer esta tabla?", expanded=False):
     st.markdown("""
-**Filas = WACC** (costo de capital). Si el WACC sube (más riesgo o tasas más altas), el VAN baja.
+**Filas = WACC** (costo de capital). Cada fila vuelve a descontar los flujos con la tasa indicada.
 
-**Columnas = g** (crecimiento de los flujos). Si el negocio crece más, el VAN sube.
+**Columnas = g** (crecimiento de los flujos). Cada columna proyecta los flujos con la tasa indicada.
 
 - 🟢 **Verde**: proyecto rentable bajo esa combinación.
 - 🔴 **Rojo**: proyecto no rentable bajo esa combinación.
 - **Celda con borde azul** = tu caso base (valores actuales del sidebar).
+- **—**: el VAN de esa combinación no puede calcularse.
 - **Regla práctica**: si la mayoría de celdas son verdes, el proyecto es robusto.
 """)
 
@@ -555,12 +582,9 @@ for dw in WACC_DELTAS:
     for dg in G_EXP_DELTAS:
         w = wacc + dw
         g = g_exp + dg
-        if w > (g_inf + MIN_SPREAD) and w > 0:
-            fs   = fcf_y1_calc * (1 + g) ** (years - 1)
-            tv_s = (fs[-1] * (1 + g_inf)) / (w - g_inf)
-            row.append(float(np.sum(fs / (1+w)**years) + tv_s/(1+w)**n_years - capex0))
-        else:
-            row.append(float("nan"))
+        fs = fcf_y1_calc * (1 + g) ** (years - 1)
+        _, _, _, sensitivity_npv = calculate_dcf(capex0, fs, years, w, g_inf)
+        row.append(sensitivity_npv)
     sens_rows.append(row)
 
 g_th = "".join(f'<th style="padding:5px 8px;text-align:right;color:#66a9ff;font-size:.8rem;">{lbl}</th>' for lbl in g_exp_labels)
@@ -678,6 +702,8 @@ onepager = rep.OnePager(
     p50=p50,
     checks=[(a, bool(b)) for a, b in checks],
     fcf_years=[float(x) for x in fcf_series],
+    dep_y1=float(dep_y1),
+    irr_includes_terminal=bool(valid_tv),
 )
 
 col_dl1, col_dl2 = st.columns(2, gap="medium")
